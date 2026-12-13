@@ -213,7 +213,8 @@ export async function resolveJfoChannel(channelId: string): Promise<JfoResolvedC
         ? Object.entries(keyMap).map(([k, v]) => `${String(k).replace(/-/g, '').toLowerCase()}:${String(v).toLowerCase()}`)
         : (keys.length > 0 ? keys : (keyId && key ? [`${keyId}:${key}`] : []));
     const ckQuery = allKeyPairs.length > 0 ? `&clearkey=${encodeURIComponent(allKeyPairs.join(','))}` : '';
-    const playUrl = `/play_consumet.php?channel_id=jfo-${encodeURIComponent(cleanId)}&url=${encodeURIComponent(manifestUrl)}&key_id=${encodeURIComponent(keyId)}&key=${encodeURIComponent(key)}${ckQuery}&name=${encodeURIComponent(channelName)}&source=jfo&type=${isHls ? 'hls' : 'dash'}`;
+    const tokQuery = cookie ? `&token=${encodeURIComponent(cookie)}` : '';
+    const playUrl = `/play_consumet.php?channel_id=jfo-${encodeURIComponent(cleanId)}&url=${encodeURIComponent(manifestUrl)}&key_id=${encodeURIComponent(keyId)}&key=${encodeURIComponent(key)}${ckQuery}${tokQuery}&name=${encodeURIComponent(channelName)}&source=jfo&type=${isHls ? 'hls' : 'dash'}`;
 
     const resolved: JfoResolvedChannel = {
         success: true,
@@ -233,7 +234,7 @@ export async function resolveJfoChannel(channelId: string): Promise<JfoResolvedC
     return resolved;
 }
 
-export async function getJfoRewrittenManifest(channelId: string): Promise<{ manifest: string; contentType: string } | null> {
+export async function getJfoRewrittenManifest(channelId: string): Promise<{ manifest?: string; contentType?: string; redirectUrl?: string } | null> {
     const resolved = await resolveJfoChannel(channelId);
     if (!resolved.success || !resolved.mpdUrl) return null;
 
@@ -242,47 +243,53 @@ export async function getJfoRewrittenManifest(channelId: string): Promise<{ mani
         ? `${resolved.mpdUrl}${sep}${resolved.cookie}`
         : resolved.mpdUrl;
 
-    const { status, body } = await fetchIPv4(authedMpdUrl, {
-        'Referer': 'https://www.jiotv.com/',
-        'Origin': 'https://www.jiotv.com',
-        'Cookie': resolved.cookie,
-        'User-Agent': 'Mozilla/5.0 (Linux; Android 11; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36'
-    }, 10000);
+    try {
+        const { status, body } = await fetchIPv4(authedMpdUrl, {
+            'Referer': 'https://www.jiotv.com/',
+            'Origin': 'https://www.jiotv.com',
+            'Cookie': resolved.cookie,
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 11; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36'
+        }, 10000);
 
-    if (status < 200 || status >= 400 || !body) return null;
+        if (status < 200 || status >= 400 || !body) {
+            return { redirectUrl: authedMpdUrl };
+        }
 
-    if (resolved.mpdUrl.includes('.m3u8')) {
-        return { manifest: body, contentType: 'application/vnd.apple.mpegurl' };
+        if (resolved.mpdUrl.includes('.m3u8')) {
+            return { manifest: body, contentType: 'application/vnd.apple.mpegurl' };
+        }
+
+        const baseDir = resolved.mpdUrl.substring(0, resolved.mpdUrl.lastIndexOf('/') + 1);
+        const xmlCookie = resolved.cookie ? resolved.cookie.replace(/&/g, '&amp;') : '';
+        let manifest = body;
+
+        if (/<BaseURL>/i.test(manifest)) {
+            manifest = manifest.replace(/<BaseURL>([^<]+)<\/BaseURL>/gi, (_, inner) => {
+                const trimmed = inner.trim();
+                const abs = trimmed.startsWith('http') ? trimmed : new URL(trimmed, baseDir).toString();
+                return `<BaseURL>${abs.split('?')[0]}</BaseURL>`;
+            });
+        } else {
+            manifest = manifest.replace(/<MPD([^>]*)>/i, `<MPD$1>\n  <BaseURL>${baseDir}</BaseURL>`);
+        }
+
+        if (xmlCookie) {
+            manifest = manifest.replace(/\b(media|initialization)="([^"]+)"/gi, (_, attr, val) => {
+                if (val.includes('__hdnea__=')) return `${attr}="${val}"`;
+                const sep2 = val.includes('?') ? '&amp;' : '?';
+                return `${attr}="${val}${sep2}${xmlCookie}"`;
+            });
+        }
+
+        if (!manifest.includes('1077efec-c0b2-4d02-ace3-3c1e52e2fb4b') && resolved.keyId) {
+            manifest = manifest.replace(
+                /<AdaptationSet([^>]*)>/gi,
+                `<AdaptationSet$1>\n      <ContentProtection schemeIdUri="urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b"/>`
+            );
+        }
+
+        return { manifest, contentType: 'application/dash+xml' };
+    } catch {
+        return { redirectUrl: authedMpdUrl };
     }
-
-    const baseDir = resolved.mpdUrl.substring(0, resolved.mpdUrl.lastIndexOf('/') + 1);
-    const xmlCookie = resolved.cookie ? resolved.cookie.replace(/&/g, '&amp;') : '';
-    let manifest = body;
-
-    if (/<BaseURL>/i.test(manifest)) {
-        manifest = manifest.replace(/<BaseURL>([^<]+)<\/BaseURL>/gi, (_, inner) => {
-            const trimmed = inner.trim();
-            const abs = trimmed.startsWith('http') ? trimmed : new URL(trimmed, baseDir).toString();
-            return `<BaseURL>${abs.split('?')[0]}</BaseURL>`;
-        });
-    } else {
-        manifest = manifest.replace(/<MPD([^>]*)>/i, `<MPD$1>\n  <BaseURL>${baseDir}</BaseURL>`);
-    }
-
-    if (xmlCookie) {
-        manifest = manifest.replace(/\b(media|initialization)="([^"]+)"/gi, (_, attr, val) => {
-            if (val.includes('__hdnea__=')) return `${attr}="${val}"`;
-            const sep = val.includes('?') ? '&amp;' : '?';
-            return `${attr}="${val}${sep}${xmlCookie}"`;
-        });
-    }
-
-    if (!manifest.includes('1077efec-c0b2-4d02-ace3-3c1e52e2fb4b') && resolved.keyId) {
-        manifest = manifest.replace(
-            /<AdaptationSet([^>]*)>/gi,
-            `<AdaptationSet$1>\n      <ContentProtection schemeIdUri="urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b"/>`
-        );
-    }
-
-    return { manifest, contentType: 'application/dash+xml' };
 }
