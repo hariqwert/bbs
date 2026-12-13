@@ -207,14 +207,15 @@ export async function resolveJfoChannel(channelId: string): Promise<JfoResolvedC
         };
     }
 
-    const manifestUrl = `/api/jfo/manifest/${encodeURIComponent(cleanId)}.mpd`;
     const isHls = mpdUrl.includes('.m3u8');
+    const manifestUrl = `/api/jfo/manifest/${encodeURIComponent(cleanId)}.${isHls ? 'm3u8' : 'mpd'}`;
     const allKeyPairs = Object.keys(keyMap).length > 0
         ? Object.entries(keyMap).map(([k, v]) => `${String(k).replace(/-/g, '').toLowerCase()}:${String(v).toLowerCase()}`)
         : (keys.length > 0 ? keys : (keyId && key ? [`${keyId}:${key}`] : []));
-    const ckQuery = allKeyPairs.length > 0 ? `&clearkey=${encodeURIComponent(allKeyPairs.join(','))}` : '';
+    const drmQuery = (!isHls && keyId && key) ? `&key_id=${encodeURIComponent(keyId)}&key=${encodeURIComponent(key)}` : '';
+    const ckQuery = (!isHls && allKeyPairs.length > 0) ? `&clearkey=${encodeURIComponent(allKeyPairs.join(','))}` : '';
     const tokQuery = cookie ? `&token=${encodeURIComponent(cookie)}` : '';
-    const playUrl = `/play_consumet.php?channel_id=jfo-${encodeURIComponent(cleanId)}&url=${encodeURIComponent(manifestUrl)}&key_id=${encodeURIComponent(keyId)}&key=${encodeURIComponent(key)}${ckQuery}${tokQuery}&name=${encodeURIComponent(channelName)}&source=jfo&type=${isHls ? 'hls' : 'dash'}`;
+    const playUrl = `/play_consumet.php?channel_id=jfo-${encodeURIComponent(cleanId)}&url=${encodeURIComponent(manifestUrl)}${drmQuery}${ckQuery}${tokQuery}&name=${encodeURIComponent(channelName)}&source=jfo&type=${isHls ? 'hls' : 'dash'}`;
 
     const resolved: JfoResolvedChannel = {
         success: true,
@@ -232,6 +233,52 @@ export async function resolveJfoChannel(channelId: string): Promise<JfoResolvedC
 
     resolveCache.set(cleanId, { data: resolved, expiresAt: Date.now() + RESOLVE_TTL_MS });
     return resolved;
+}
+
+function rewriteJfoHlsPlaylist(body: string, baseUrl: string, cookie: string, channelId: string): string {
+    const appendTok = (u: string) => {
+        if (!cookie || u.includes('__hdnea__=')) return u;
+        return `${u}${u.includes('?') ? '&' : '?'}${cookie}`;
+    };
+    const toTarget = (rawUri: string) => {
+        const abs = rawUri.startsWith('http') ? rawUri : new URL(rawUri, baseUrl).toString();
+        const authed = appendTok(abs);
+        if (/\.m3u8(\?|$)/i.test(abs)) {
+            return `/api/jfo/proxy?id=${encodeURIComponent(channelId)}&url=${encodeURIComponent(authed)}`;
+        }
+        return authed;
+    };
+
+    return body.split(/\r?\n/).map((line) => {
+        const t = line.trim();
+        if (!t) return line;
+        if (t.startsWith('#')) {
+            return line.replace(/URI="([^"]+)"/gi, (_, uri) => `URI="${toTarget(uri)}"`);
+        }
+        return toTarget(t);
+    }).join('\n');
+}
+
+export async function proxyJfoUrl(channelId: string, targetUrl: string): Promise<{ status: number; contentType: string; body?: string; redirectUrl?: string } | null> {
+    const resolved = await resolveJfoChannel(channelId);
+    const cookie = resolved.cookie || '';
+    const sep = targetUrl.includes('?') ? '&' : '?';
+    const authedUrl = (cookie && !targetUrl.includes('__hdnea__=')) ? `${targetUrl}${sep}${cookie}` : targetUrl;
+    try {
+        const { status, body } = await fetchIPv4(authedUrl, {
+            'Referer': 'https://www.jiotv.com/',
+            'Origin': 'https://www.jiotv.com',
+            'Cookie': cookie,
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 11; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36'
+        }, 10000);
+        if (status < 200 || status >= 400 || !body) {
+            return { status: 302, contentType: 'application/vnd.apple.mpegurl', redirectUrl: authedUrl };
+        }
+        const rewritten = rewriteJfoHlsPlaylist(body, authedUrl, cookie, channelId);
+        return { status: 200, contentType: 'application/vnd.apple.mpegurl', body: rewritten };
+    } catch {
+        return { status: 302, contentType: 'application/vnd.apple.mpegurl', redirectUrl: authedUrl };
+    }
 }
 
 export async function getJfoRewrittenManifest(channelId: string): Promise<{ manifest?: string; contentType?: string; redirectUrl?: string } | null> {
@@ -256,7 +303,10 @@ export async function getJfoRewrittenManifest(channelId: string): Promise<{ mani
         }
 
         if (resolved.mpdUrl.includes('.m3u8')) {
-            return { manifest: body, contentType: 'application/vnd.apple.mpegurl' };
+            return {
+                manifest: rewriteJfoHlsPlaylist(body, authedMpdUrl, resolved.cookie, resolved.channelId),
+                contentType: 'application/vnd.apple.mpegurl'
+            };
         }
 
         const baseDir = resolved.mpdUrl.substring(0, resolved.mpdUrl.lastIndexOf('/') + 1);
